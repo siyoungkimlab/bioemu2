@@ -198,6 +198,10 @@ _FORCEFIELD_PARAMS: dict[str, str] = {
     "pairs14.enabled": "pairs14",
     "stretchbend.enabled": "stretchbend",
     "nonbonded.enabled": "nonbonded",
+    # The protein force field CMAP of the amino acids matched inside a
+    # ligand (gaff2 / openff presets only). Off unless asked for.
+    "cmap.enabled": "cmap",
+    "cmap.weight": "cmap_weight",
     "bond.uniform_k": "bond_uniform_k",
     "angle.uniform_k": "angle_uniform_k",
     # Realistic nonbonded, opt-in: real Coulomb and the force field's own
@@ -235,7 +239,7 @@ _FORCEFIELD_FLAGS = frozenset({
     "bond.uniform_k", "angle.uniform_k", "hydrogen",
     "bond.enabled", "angle.enabled", "torsion.enabled",
     "pairs14.enabled", "stretchbend.enabled", "nonbonded.enabled",
-    "guidance.ramp",
+    "cmap.enabled", "guidance.ramp",
 })
 
 #: The six MMFF energy functions, for ``-F terms=``.
@@ -312,6 +316,13 @@ def _parse_forcefield_params(values: tuple[str, ...],
                 f"unknown force-field parameter {key!r}. Valid: terms, all.weight, "
                 + ", ".join(sorted(_FORCEFIELD_PARAMS))
             )
+        if key.startswith("cmap.") and factory is not None:
+            import inspect
+
+            if "cmap" not in inspect.signature(factory).parameters:
+                raise ValueError(
+                    f"--forcefield-param {key}: CMAP is a protein force-field "
+                    "term, carried by the gaff2 and openff samplers only")
         if key in _FORCEFIELD_FLAGS:
             low = raw.lower()
             if low in ("1", "true", "yes", "on"):
@@ -495,8 +506,44 @@ def _load_potentials(preset: str, path: Path | None,
     return tuple(instantiate(config.potentials))
 
 
+def _ligand_params_env(paths) -> None:
+    """--ligand-params: hand the files to gaff_params through the environment."""
+    import os
+
+    if paths:
+        os.environ["LIGAND_FF_PARAMS"] = os.pathsep.join(
+            os.path.abspath(p) for p in paths)
+
+
+def _allow_missing_env(value) -> None:
+    """--allow-missing-ligand-params: see gaff_params.missing."""
+    import os
+
+    if value:
+        os.environ["LIGAND_FF_ALLOW_MISSING"] = "1"
+
+
 def _common_options(function: Callable) -> Callable:
     options = [
+        click.option(
+            "--ligand-params",
+            multiple=True,
+            type=click.Path(exists=True),
+            expose_value=False,
+            callback=lambda ctx, param, value: _ligand_params_env(value),
+            help="A ligand parameter file for the gaff2 / openff samplers, or a "
+            "directory of them; repeatable. Written where boonza and AmberTools "
+            "are installed with: python gaff_params.py --ligand-ff FF --out FILE "
+            "SMILES. Read before the parameter cache.",
+        ),
+        click.option(
+            "--allow-missing-ligand-params",
+            is_flag=True,
+            expose_value=False,
+            callback=lambda ctx, param, value: _allow_missing_env(value),
+            help="Let a ligand that has no gaff2 / openff parameters run unsteered, "
+            "with a warning. Without this flag it is an error.",
+        ),
         click.option(
             "--system",
             type=click.Path(path_type=Path, dir_okay=False),

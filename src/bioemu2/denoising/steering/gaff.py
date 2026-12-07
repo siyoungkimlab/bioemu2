@@ -42,7 +42,7 @@ from bioemu2.denoising.steering.feats import (
 from bioemu2.denoising.steering.mmff import ligand_smiles_from_system
 from bioemu2.structure import AllAtomStructure
 from bioemu2.structure.batch import batch_collate
-from bioemu2.denoising.steering.gaff_params import map_to, parameters_for
+from bioemu2.denoising.steering.gaff_params import map_to, missing, parameters_for
 from bioemu2.denoising.steering.gaff_params import DEFAULT_PROTEIN_FF
 
 # Which cached parameterization to read. None selects pure
@@ -143,6 +143,9 @@ def gaff_terms_from_system(system: System, ligand_ff: str | None = None) -> GAFF
         # silently do nothing on a cold cache.
         data = parameters_for(smiles, protein_ff=PROTEIN_FF, ligand_ff=ligand_ff)
         if data is None:
+            # Raises unless opted out: a silent skip here is a run that looks
+            # steered and is not.
+            missing(smiles, ligand_ff)
             continue
         parameterized += 1
         mol = MolFromSmiles(smiles)
@@ -151,15 +154,16 @@ def gaff_terms_from_system(system: System, ligand_ff: str | None = None) -> GAFF
         mol_wo_hs = RemoveAllHs(mol_w_hs)
         idx_map = _atom_name_idx_map(batch, 0, atom_lo, atom_hi, mol_wo_hs)
         if not idx_map:
-            logger.warning("GAFF: no atom-name match for %r", smiles)
+            missing(smiles, ligand_ff,
+                    "its atoms could not be matched to the system's by name")
             continue
         # Two hops: canonical index -> this molecule's index (graph match),
         # then this molecule's index -> the batch's global atom index (the
         # template builder's own atom names).
         canon_to_local = map_to(mol_wo_hs, data)
         if canon_to_local is None:
-            logger.warning("GAFF: cached entry does not match the ligand for %r",
-                           smiles)
+            missing(smiles, ligand_ff,
+                    "its parameter entry does not match the ligand's atoms and bonds")
             continue
         local_to_global = dict(idx_map)
 

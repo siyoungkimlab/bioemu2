@@ -99,6 +99,97 @@ CACHE_FORMAT = 3
 LIGAND_FF: str = "gaff2"
 
 
+#: Ligand parameter files given by hand (--ligand-params / --ligand_params):
+#: files, or directories of them, separated by os.pathsep. They are read
+#: before the cache, so parameters made on one machine run on any other.
+PARAMS_ENV = "LIGAND_FF_PARAMS"
+#: "1" lets a ligand that has no parameters run unsteered, with a warning, as
+#: every such ligand did before 2026-12-05 (--allow-missing-ligand-params).
+ALLOW_MISSING_ENV = "LIGAND_FF_ALLOW_MISSING"
+
+
+class LigandParameterError(RuntimeError):
+    """The ligand force field asked for cannot be applied as asked."""
+
+
+class MissingLigandParameters(LigandParameterError):
+    """A gaff2 / OpenFF sampler was chosen and a ligand has no parameters."""
+
+
+#: Why the last lookup of (smiles, ligand_ff) came back empty, for missing().
+_WHY: dict[tuple[str, str], str] = {}
+
+
+def _explicit(smiles: str, lf: str) -> dict | None:
+    """The entry for ``smiles`` among the files of PARAMS_ENV, or None.
+
+    A file for this ligand under ANOTHER force field is an error rather than a
+    miss: steering with the wrong parameters, or falling back to the cache
+    behind the user's back, are both worse than stopping.
+    """
+    given = [x for x in os.environ.get(PARAMS_ENV, "").split(os.pathsep) if x]
+    if not given:
+        return None
+    want = canonical(smiles) or smiles
+    other = []
+    for item in given:
+        p = Path(item)
+        if not p.exists():
+            raise LigandParameterError(f"ligand parameter file {p} does not exist")
+        for f in (sorted(p.glob("*.json")) if p.is_dir() else [p]):
+            try:
+                data = json.loads(f.read_text())
+                has = canonical(data["smiles"]) or data["smiles"]
+                data["bonds"]
+            except Exception as exc:  # noqa: BLE001
+                if p.is_dir():
+                    continue             # a directory may hold other JSON
+                raise LigandParameterError(
+                    f"{f} is not a ligand parameter file ({type(exc).__name__}: "
+                    f"{exc}). Write one with: python {Path(__file__).name} "
+                    "--ligand-ff FF --out FILE SMILES") from exc
+            if has != want:
+                continue
+            if data.get("ligand_ff", "gaff2") == lf:
+                return data
+            other.append((f, data.get("ligand_ff", "gaff2")))
+    if other:
+        f, has_ff = other[0]
+        raise LigandParameterError(
+            f"{f} holds {has_ff} parameters for ligand {smiles!r}, but the "
+            f"sampler is {lf}. Use --sampler {has_ff}, or write the file with "
+            f"--ligand-ff {lf}.")
+    return None
+
+
+def missing(smiles: str, ligand_ff: str | None = None, why: str | None = None) -> None:
+    """A ligand the sampler was asked to steer has no parameters.
+
+    Raises MissingLigandParameters. Returning quietly here is how a gaff2 or
+    OpenFF run used to finish with no force field applied at all, its output
+    indistinguishable from a steered one. ALLOW_MISSING_ENV=1 turns it back
+    into a warning, for a system where leaving one ligand unsteered is meant.
+    """
+    lf = ligand_ff or LIGAND_FF
+    why = why or _WHY.get((smiles, lf)) or "no parameters were found for it"
+    this = Path(__file__).name
+    msg = (
+        f"--sampler {lf} cannot steer ligand {smiles!r}: {why}. Nothing of {lf} "
+        "would be applied to it. Either (a) install the ligand-ff extra (boonza) "
+        "and AmberTools (conda) in this environment, or point "
+        f"{PYTHON_ENV} at a python that has them, so it is parameterized on the fly; "
+        f"(b) parameterize it where they are installed -- python {this} "
+        f"--ligand-ff {lf} --out ligand.json 'SMILES' -- and pass the file with "
+        "--ligand-params / --ligand_params; or (c) run it unsteered on purpose "
+        f"with --allow-missing-ligand-params ({ALLOW_MISSING_ENV}=1). "
+        "--sampler mmff needs none of this."
+    )
+    if os.environ.get(ALLOW_MISSING_ENV, "").strip().lower() in ("1", "true", "yes", "on"):
+        logger.warning("%s Left unsteered, as allowed.", msg)
+        return
+    raise MissingLigandParameters(msg)
+
+
 def cache_path(smiles: str,
                protein_ff: str | None = DEFAULT_PROTEIN_FF,
                ligand_ff: str | None = None) -> Path:
@@ -116,6 +207,47 @@ def cache_path(smiles: str,
     return CACHE_DIR / f"{hashlib.sha256(key.encode()).hexdigest()[:24]}.json"
 
 
+#: A python that has boonza and AmberTools (a conda env's bin/python). Where
+#: this environment has neither, a ligand that is not cached is parameterized
+#: through it, in a subprocess, so the run is still one command.
+#: LIGAND_FF_PYTHONPATH, if set, is that interpreter's PYTHONPATH.
+PYTHON_ENV = "LIGAND_FF_PYTHON"
+
+
+def _compute_elsewhere(smiles: str, protein_ff: str | None, lf: str) -> dict | None:
+    """Parameterize ``smiles`` with the interpreter PYTHON_ENV names, which runs
+    this same file; returns the entry it cached, or None (and says why)."""
+    exe = os.environ.get(PYTHON_ENV)
+    if not exe or protein_ff != DEFAULT_PROTEIN_FF:
+        return None
+    import subprocess
+
+    prefix = Path(exe).absolute().parent.parent
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME")}
+    if os.environ.get("LIGAND_FF_PYTHONPATH"):
+        env["PYTHONPATH"] = os.environ["LIGAND_FF_PYTHONPATH"]
+    env["PATH"] = f"{prefix / 'bin'}{os.pathsep}{env.get('PATH', '')}"
+    if (prefix / "bin" / "antechamber").exists():
+        env["AMBERHOME"] = str(prefix)
+    env["GAFF_CACHE"] = str(CACHE_DIR)
+    logger.warning("parameterizing %r (%s) through %s=%s; cached afterwards",
+                   smiles, lf, PYTHON_ENV, exe)
+    try:
+        run = subprocess.run(
+            [exe, str(Path(__file__).resolve()), "--ligand-ff", lf, smiles],
+            env=env, capture_output=True, text=True, check=False)
+    except OSError as exc:
+        _WHY[(smiles, lf)] = f"{PYTHON_ENV}={exe} could not be run ({exc})"
+        return None
+    path = cache_path(smiles, protein_ff, lf)
+    if run.returncode != 0 or not path.exists():
+        tail = " | ".join((run.stderr or run.stdout or "").strip().splitlines()[-3:])
+        _WHY[(smiles, lf)] = (f"parameterizing it through {PYTHON_ENV}={exe} "
+                              f"failed: {tail[:400]}")
+        return None
+    return json.loads(path.read_text())
+
+
 def parameters_for(smiles: str, *, allow_compute: bool = True,
                    protein_ff: str | None = DEFAULT_PROTEIN_FF,
                    ligand_ff: str | None = None,
@@ -127,6 +259,10 @@ def parameters_for(smiles: str, *, allow_compute: bool = True,
     antechamber in an environment that has no AmberTools.
     """
     lf = ligand_ff or LIGAND_FF
+    _WHY.pop((smiles, lf), None)
+    data = _explicit(smiles, lf)
+    if data is not None:
+        return data
     path = cache_path(smiles, protein_ff, lf)
     if path.exists():
         try:
@@ -134,7 +270,18 @@ def parameters_for(smiles: str, *, allow_compute: bool = True,
             # The key already carries the force field; this guards against an
             # entry written under the wrong label, which has happened before.
             if data.get("ligand_ff", lf) == lf:
-                return data
+                if not _predates_pseudopeptide(data, smiles, protein_ff, lf):
+                    return data
+                if not allow_compute:
+                    logger.warning(
+                        "the %s parameters cached for %r predate pseudopeptide "
+                        "matching: its amino acids carry no protein types and no "
+                        "CMAP. Warm the cache again: python %s %r",
+                        lf, smiles, Path(__file__).name, smiles)
+                    return data
+                logger.warning("GAFF cache %s predates pseudopeptide matching for "
+                               "%s; recomputing", path, lf)
+                return compute(smiles, protein_ff=protein_ff, ligand_ff=lf)
             logger.warning("GAFF cache %s holds %s, not %s; recomputing",
                            path, data.get("ligand_ff"), lf)
         except Exception:  # noqa: BLE001
@@ -143,10 +290,23 @@ def parameters_for(smiles: str, *, allow_compute: bool = True,
         logger.warning(
             "no GAFF parameters cached for %r. Warm the cache where boonza and "
             "AmberTools are installed: python gaff_params.py %r", smiles, smiles)
+        _WHY[(smiles, lf)] = (f"it is not in the parameter cache ({CACHE_DIR}) "
+                              "and this lookup may not compute")
         return None
     try:
-        return compute(smiles, protein_ff=protein_ff, ligand_ff=lf)
-    except ImportError:
+        data = compute(smiles, protein_ff=protein_ff, ligand_ff=lf)
+        if data is None:
+            _WHY[(smiles, lf)] = (f"it is not in the parameter cache ({CACHE_DIR}) "
+                                  "and boonza could not parameterize it")
+        return data
+    except ImportError as exc:
+        # No boonza here. Another interpreter may have it (PYTHON_ENV).
+        data = _compute_elsewhere(smiles, protein_ff, lf)
+        if data is not None:
+            return data
+        _WHY.setdefault((smiles, lf), (
+            f"it is not in the parameter cache ({CACHE_DIR}), and it cannot be "
+            f"parameterized here because a package is not installed ({exc})"))
         # An optional restraint must not kill a prediction. Without boonza
         # there is nothing to compute from, so warn and contribute no terms --
         # raising here took down three ring runs over two uncached ligands.
@@ -156,6 +316,37 @@ def parameters_for(smiles: str, *, allow_compute: bool = True,
             "cache where boonza and AmberTools are installed: "
             "python gaff_params.py %r", smiles, smiles)
         return None
+
+
+def _openff_pseudopeptide() -> bool:
+    """Whether this boonza's openff_patch matches amino acids inside a ligand."""
+    try:
+        import inspect
+
+        import boonza
+        return "pseudopeptide" in inspect.signature(boonza.openff_patch).parameters
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _predates_pseudopeptide(data: dict, smiles: str, protein_ff: str | None,
+                            lf: str) -> bool:
+    """An OpenFF entry of a peptide-like ligand written before OpenFF ligands
+    took the protein force field on their amino acids.
+
+    Only an entry that could change is stale: one made against a protein force
+    field, of a molecule with an N-C-C(=O) in it, where boonza can now match.
+    """
+    if protein_ff is None or not lf.startswith("openff") or "pseudopeptide" in data:
+        return False
+    try:
+        from rdkit.Chem import MolFromSmarts, MolFromSmiles
+        mol = MolFromSmiles(smiles)
+        if mol is None or not mol.HasSubstructMatch(MolFromSmarts("[#7][#6X4][#6X3]=O")):
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+    return _openff_pseudopeptide()
 
 
 def compute(smiles: str, protein_ff: str | None = DEFAULT_PROTEIN_FF,
@@ -221,6 +412,7 @@ def compute(smiles: str, protein_ff: str | None = DEFAULT_PROTEIN_FF,
     # them the protein force field. It only does anything when one is supplied:
     # gaff2_patch with no force fields builds a complete GAFF2 field, and a
     # peptide ligand then comes back with no CMAP at all.
+    pseudo = None
     if protein_ff is None:
         # Pure GAFF2: gaff2_patch with NO force fields builds a complete GAFF2
         # field, so there is nothing to merge and no pseudopeptide matching.
@@ -244,13 +436,18 @@ def compute(smiles: str, protein_ff: str | None = DEFAULT_PROTEIN_FF,
         # DEFAULT_PROTEIN_FF, so this was the branch that always ran.
         if lf.startswith("openff"):
             # openff_patch takes the same (system, forcefields) positional
-            # pair. It has no pseudopeptide argument, so a PEPTIDE ligand gets
-            # no CMAP and no protein types for its residues under OpenFF; for
-            # the small molecules this is used on there is nothing to match.
+            # pair, and pseudopeptide="protein" as gaff2_patch does: the amino
+            # acids inside the ligand take the protein types, charges and CMAP,
+            # every other term stays OpenFF's. A boonza without the option
+            # leaves a peptide ligand whole-molecule OpenFF, with no CMAP; the
+            # entry records which it was.
+            pseudo = "protein" if _openff_pseudopeptide() else None
             patch = boonza.openff_patch(
                 system, [protein_ff], ligandff=lf,
-                charge_model="am1bcc", charge_geometry=charge_geometry)
+                charge_model="am1bcc", charge_geometry=charge_geometry,
+                **({"pseudopeptide": pseudo} if pseudo else {}))
         else:
+            pseudo = "protein"
             patch = boonza.gaff2_patch(system, [protein_ff],
                                        pseudopeptide="protein",
                                        charge_geometry=charge_geometry)
@@ -266,6 +463,9 @@ def compute(smiles: str, protein_ff: str | None = DEFAULT_PROTEIN_FF,
     data: dict = {"smiles": smiles, "canonical_smiles": canon_smiles,
                   "protein_ff": protein_ff,
                   "ligand_ff": lf,
+                  # how amino acids inside the ligand were treated: "protein"
+                  # (protein types, charges and CMAP) or None (not matched)
+                  "pseudopeptide": pseudo,
                   "bonds": [], "angles": [], "torsions": [], "cmaps": [],
                   "pairs": [], "nonbonded": [], "exclusions": [],
                   "hydrogens": [], "n_heavy": None}
@@ -472,22 +672,54 @@ def map_to(mol, data: dict) -> dict[int, int] | None:
 
 
 def main(argv: list[str]) -> int:
+    """python FILE [--ligand-ff FF] [--out FILE] SMILES [SMILES ...]
+
+    Parameterize each SMILES and store it in the cache. --ligand-ff is gaff2
+    (the default) or an OpenFF release such as openff-2.2.1. --out also writes
+    the entry to a file of that name (one SMILES), to hand to a run elsewhere
+    with --ligand-params / --ligand_params.
+    """
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    if not argv:
+    lf, out, smiles_list = None, None, []
+    args = list(argv)
+    while args:
+        a = args.pop(0)
+        if a in ("--ligand-ff", "--ligand_ff", "--out"):
+            if not args:
+                print(f"{a} needs a value")
+                return 2
+            if a == "--out":
+                out = Path(args.pop(0))
+            else:
+                lf = args.pop(0)
+        else:
+            smiles_list.append(a)
+    if not smiles_list:
         print(__doc__)
+        print(main.__doc__)
+        return 2
+    if out is not None and len(smiles_list) != 1:
+        print("--out writes one ligand: give one SMILES")
         return 2
     failures = 0
-    for smiles in argv:
-        data = compute(smiles)
+    for smiles in smiles_list:
+        data = compute(smiles, ligand_ff=lf)
         if data is None:
             failures += 1
             print(f"  FAILED  {smiles}")
             continue
-        print(f"  ok  {smiles}: {len(data['bonds'])} bonds, "
+        where = cache_path(smiles, ligand_ff=lf).name
+        if out is not None:
+            tmp = out.with_name(out.name + ".tmp")
+            tmp.write_text(json.dumps(data))
+            os.replace(tmp, out)
+            where = f"{where} and {out}"
+        print(f"  ok  {smiles} ({data.get('ligand_ff')}, pseudopeptide="
+              f"{data.get('pseudopeptide')}): {len(data['bonds'])} bonds, "
               f"{len(data['angles'])} angles, {len(data['torsions'])} torsions, "
               f"{len(data.get('pairs', []))} 1-4 pairs, "
               f"{len(data.get('exclusions', []))} exclusions, "
-              f"{len(data.get('cmaps', []))} cmaps -> {cache_path(smiles).name}")
+              f"{len(data.get('cmaps', []))} cmaps -> {where}")
     return 1 if failures else 0
 
 
