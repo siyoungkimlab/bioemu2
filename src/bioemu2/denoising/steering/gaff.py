@@ -122,7 +122,7 @@ def gaff_terms_from_system(system: System, ligand_ff: str | None = None) -> GAFF
 
     import math
 
-    from rdkit.Chem import AddHs, MolFromSmiles, RemoveAllHs
+    from rdkit.Chem import AddHs, MolFromSmiles, RemoveHs
 
     considered = 0
     parameterized = 0
@@ -151,7 +151,18 @@ def gaff_terms_from_system(system: System, ligand_ff: str | None = None) -> GAFF
         mol = MolFromSmiles(smiles)
         mol_w_hs = AddHs(mol)
         _assign_mol_atom_names(mol_w_hs)
-        mol_wo_hs = RemoveAllHs(mol_w_hs)
+        # RemoveHs, not RemoveAllHs, to match the molecule gaff_params indexed
+        # the cached terms against (the boltz fork calls it the same way). RDKit
+        # keeps a hydrogen that is written out to define double-bond stereo, so a
+        # SMILES opening [H]/N=C(\\N)... has one more atom than a strip-everything
+        # molecule; dropping it made the entry's 58 atoms unmatchable against 57
+        # and map_to returned None -> MissingLigandParameters, which killed four
+        # PRETZEL targets (8G1W_L/M, 9GFI_B, 9VWT_B). A kept hydrogen is harmless
+        # downstream: it is not in the batch (the template builder strips every
+        # hydrogen), so _atom_name_idx_map never matches it and no term resolves
+        # through it -- bonded terms need both atoms heavy, and hydrogens are
+        # rebuilt from the entry's own "hydrogens" rows.
+        mol_wo_hs = RemoveHs(mol_w_hs)
         idx_map = _atom_name_idx_map(batch, 0, atom_lo, atom_hi, mol_wo_hs)
         if not idx_map:
             missing(smiles, ligand_ff,
