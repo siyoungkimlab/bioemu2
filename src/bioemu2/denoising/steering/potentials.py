@@ -2056,9 +2056,14 @@ class GAFFPotential(FeatsPotential):
 #: angle of a two-coordinate parent (hydroxyl, thiol), by atomic number.
 _H_TET = math.radians(109.4712)
 _H_TRI = math.radians(120.0)
-_H_BENT = {8: math.radians(108.5), 16: math.radians(96.0)}
-#: Rotations tried for a rotatable hydrogen (OH, SH), as the dihedral H-P-B-D in
-#: degrees, by the coordination of B (the atom the O or S is bonded to,
+#: Bend angle of a hydrogen on a two-coordinate heavy atom, by element:
+#: C-O-H in an alcohol, C-S-H in a thiol, and C=N-H on an imine or a
+#: neutral amidine/guanidine (arginine written uncharged).  The nitrogen
+#: value is what ff19SB and OpenFF give those hydrogens: 107.4 and 109.1
+#: degrees for semaglutide's two arginines.
+_H_BENT = {7: math.radians(108.0), 8: math.radians(108.5), 16: math.radians(96.0)}
+#: Rotations tried for a rotatable hydrogen (OH, SH, =NH), as the dihedral H-P-B-D in
+#: degrees, by the coordination of B (the atom the O, S or N is bonded to,
 #: hydrogens included). On a trigonal B (phenol, enol) the minima are in the
 #: plane; on a tetrahedral one (an alcohol) they are staggered. Other B keep a
 #: full scan.
@@ -2084,7 +2089,7 @@ def _hydrogen_plan(parent: list[int], bonds: list[tuple[int, int]],
       1 heavy, 4-coordinate (CH3, NH3+)  term: staggered, dihedral 180 / +60 / -60
       1 heavy, 3-coordinate (NH2, =CH2)  term: planar, dihedral 0 / 180
       1 heavy, 2-coordinate sp C (#CH)   linear: along the B->P axis
-      1 heavy, 2-coordinate (OH, SH)     rotor: lowest-energy rotamer, of 0 / 180
+      1 heavy, 2-coordinate (OH, SH, =NH) rotor: lowest-energy rotamer, of 0 / 180
                                          on a trigonal B (in plane) or 60 / 180 / 300
                                          on a tetrahedral B (staggered)
 
@@ -2142,9 +2147,22 @@ def _hydrogen_plan(parent: list[int], bonds: list[tuple[int, int]],
         else:
             uncovered += ks
     if uncovered:
+        # Name the chemistry, not just the indices: which rule a hydrogen needs
+        # follows from its parent's element, its heavy neighbours and the second
+        # shell that a dihedral reference comes from.  An empty second shell is
+        # the usual cause, and means the bond list reaching here is incomplete.
+        detail = []
+        for q in sorted({parent[k] for k in uncovered}):
+            qheavy = sorted(nb.get(q, ()))
+            qks = sorted(hs.get(q, ()))
+            second = sorted({x for b in qheavy for x in nb.get(b, ()) if x != q})
+            detail.append(
+                f"atom {q} (Z={element[q] if q < len(element) else '?'}, "
+                f"{len(qheavy)} heavy {qheavy}, {len(qks)} H, "
+                f"coord {len(qheavy) + len(qks)}, second shell {second})")
         raise NotImplementedError(
-            f"no placement rule for hydrogens {sorted(uncovered)} (parents "
-            f"{sorted({parent[k] for k in uncovered})})")
+            f"no placement rule for hydrogens {sorted(uncovered)}: "
+            + "; ".join(detail))
     return plan
 
 

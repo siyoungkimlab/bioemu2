@@ -202,9 +202,30 @@ def cache_path(smiles: str,
     # LIGAND_FF is part of the key: without it an OpenFF run would read
     # GAFF2 parameters cached by an earlier run and silently steer with the
     # wrong force field.
+    cm = requested_charge_model()
     key = (f"{canonical(smiles) or smiles}|{protein_ff or 'puregaff2'}"
-           f"|{ligand_ff or LIGAND_FF}|v{CACHE_FORMAT}")
+           f"|{ligand_ff or LIGAND_FF}|v{CACHE_FORMAT}"
+           + ("" if cm == "auto" else f"|{cm}"))
     return CACHE_DIR / f"{hashlib.sha256(key.encode()).hexdigest()[:24]}.json"
+
+
+#: Where an OpenFF ligand's partial charges come from: "auto" (the default)
+#: takes what the force field specifies -- NAGL for openff-2.3.0, AM1-BCC
+#: before it -- or name "nagl" or "am1bcc" to force one. NAGL needs
+#: openff-nagl and a torch backend in the interpreter that parameterizes
+#: (LIGAND_FF_PYTHON's, where one is set); am1bcc needs AmberTools' sqm.
+CHARGE_MODEL_ENV = "LIGAND_FF_CHARGE_MODEL"
+
+
+def requested_charge_model() -> str:
+    """CHARGE_MODEL_ENV, or "auto"."""
+    value = os.environ.get(CHARGE_MODEL_ENV, "").strip().lower()
+    if value in ("", "auto"):
+        return "auto"
+    if value not in ("nagl", "am1bcc"):
+        raise LigandParameterError(
+            f"{CHARGE_MODEL_ENV}={value!r}: expected auto, nagl or am1bcc")
+    return value
 
 
 #: A python that has boonza and AmberTools (a conda env's bin/python). Where
@@ -234,7 +255,9 @@ def _compute_elsewhere(smiles: str, protein_ff: str | None, lf: str) -> dict | N
                    smiles, lf, PYTHON_ENV, exe)
     try:
         run = subprocess.run(
-            [exe, str(Path(__file__).resolve()), "--ligand-ff", lf, smiles],
+            [exe, str(Path(__file__).resolve()), "--ligand-ff", lf,
+             *(() if requested_charge_model() == "auto"
+               else ("--charge-model", requested_charge_model())), smiles],
             env=env, capture_output=True, text=True, check=False)
     except OSError as exc:
         _WHY[(smiles, lf)] = f"{PYTHON_ENV}={exe} could not be run ({exc})"
@@ -351,10 +374,12 @@ def _predates_pseudopeptide(data: dict, smiles: str, protein_ff: str | None,
 
 def compute(smiles: str, protein_ff: str | None = DEFAULT_PROTEIN_FF,
             charge_geometry: str = "reference",
-            ligand_ff: str | None = None) -> dict | None:
+            ligand_ff: str | None = None,
+            charge_model: str | None = None) -> dict | None:
     """Parameterize with GAFF2 through boonza and write the cache entry."""
     # The ligand force field, e.g. "gaff2" or "openff-2.2.1"; None is LIGAND_FF.
     lf = ligand_ff or LIGAND_FF
+    charge_model = charge_model or requested_charge_model()
     try:
         import boonza
     except ImportError as exc:
@@ -423,7 +448,7 @@ def compute(smiles: str, protein_ff: str | None = DEFAULT_PROTEIN_FF,
             # to NAGL, which needs a torch backend that is not installed --
             # and fixing the charges also isolates the force-field change.
             merged = boonza.openff_patch(
-                system, [], ligandff=lf, charge_model="am1bcc",
+                system, [], ligandff=lf, charge_model=charge_model,
                 charge_geometry=charge_geometry)
         else:
             merged = boonza.gaff2_patch(
@@ -444,7 +469,7 @@ def compute(smiles: str, protein_ff: str | None = DEFAULT_PROTEIN_FF,
             pseudo = "protein" if _openff_pseudopeptide() else None
             patch = boonza.openff_patch(
                 system, [protein_ff], ligandff=lf,
-                charge_model="am1bcc", charge_geometry=charge_geometry,
+                charge_model=charge_model, charge_geometry=charge_geometry,
                 **({"pseudopeptide": pseudo} if pseudo else {}))
         else:
             pseudo = "protein"
@@ -463,6 +488,7 @@ def compute(smiles: str, protein_ff: str | None = DEFAULT_PROTEIN_FF,
     data: dict = {"smiles": smiles, "canonical_smiles": canon_smiles,
                   "protein_ff": protein_ff,
                   "ligand_ff": lf,
+                  "charge_model": charge_model,
                   # how amino acids inside the ligand were treated: "protein"
                   # (protein types, charges and CMAP) or None (not matched)
                   "pseudopeptide": pseudo,
@@ -684,12 +710,15 @@ def main(argv: list[str]) -> int:
     args = list(argv)
     while args:
         a = args.pop(0)
-        if a in ("--ligand-ff", "--ligand_ff", "--out"):
+        if a in ("--ligand-ff", "--ligand_ff", "--out",
+                 "--charge-model", "--charge_model"):
             if not args:
                 print(f"{a} needs a value")
                 return 2
             if a == "--out":
                 out = Path(args.pop(0))
+            elif a in ("--charge-model", "--charge_model"):
+                os.environ[CHARGE_MODEL_ENV] = args.pop(0)
             else:
                 lf = args.pop(0)
         else:

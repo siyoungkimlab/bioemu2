@@ -44,9 +44,9 @@ from bioemu2.trajectory_io import coords_angstrom_to_trajectory
 logger = logging.getLogger(__name__)
 
 SamplerPreset = Literal["edm", "edm_gd", "edm_fk", "edm_fkc",
-                        "mmff", "gaff2", "openff-2.2.1"]
+                        "mmff", "gaff2", "openff-2.2.1", "openff-2.3.0"]
 #: Presets built from get_gaff_potentials, each named for its ligand force field.
-GAFF_PRESETS = ("gaff2", "openff-2.2.1")
+GAFF_PRESETS = ("gaff2", "openff-2.2.1", "openff-2.3.0")
 
 
 def _apply_sampler_params(sampler: Sampler, params: dict | None) -> Sampler:
